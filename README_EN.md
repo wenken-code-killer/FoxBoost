@@ -85,7 +85,7 @@ flowchart TD
 - **Automatic game discovery**: reads Steam registry keys, multi-library `libraryfolders.vdf` and `appmanifest_4356430.acf` to locate NBA 2K27 and `pso.bin`; custom profiles can be added for any game.
 - **Bilingual UI**: switch 中文 / EN from the bottom of the sidebar; every screen, toast and label switches instantly, and the first run picks the OS language.
 - **Light / dark follows Windows**: Auto mode (default) reads `AppsUseLightTheme` every 1.5 seconds and switches palettes on the fly; Light or Dark can also be pinned in Customize → Appearance.
-- **Built-in update check**: calls the GitHub Releases API through Windows WinHTTP and compares semantic versions; goes online only when you click Check for updates, with no third-party HTTP crate.
+- **Built-in update check with auto-upgrade**: calls the GitHub Releases API through Windows WinHTTP and compares semantic versions; goes online only when you click Check for updates. If the online version matches yours, a dialog says you are on the latest version; if a newer one exists, the new build is downloaded, verified, swapped in and the app restarts automatically — no third-party HTTP crate.
 - **Physics-based motion**: damped springs with fixed sub-stepping drive the nav indicator, page fade-ins and switches — smooth and frame-rate independent.
 - **On-demand vector icons + system fonts**: only 16 Lucide icon paths are embedded (no icon font or full set); only system-installed CJK fonts are loaded, saving memory and size.
 - **Live self-proof dashboard**: CPU / memory / FoxBoost usage / game process in real time, plus a Before vs After table (priority, background scheduling, shader cache, VBS state).
@@ -119,7 +119,19 @@ flowchart TD
 4. Open **Game Boost** and confirm NBA 2K27 shows **Located**. Use **Preload now** to prefetch manually, or **Advanced** to tune priority, poll / exit intervals, throttled processes and the whitelist.
 5. Start the game: FoxBoost detects the running process and applies the boost automatically. For hands-free use, enable **Guard at logon**.
 6. On exit, priorities are restored automatically. To undo system changes, use **Rollback** in System Boost (click twice to confirm).
-7. Extras: switch **中文 / EN** at the sidebar bottom; change theme mode and 6 accent colors in **Customize → Appearance**; check the latest GitHub release via **Check for updates** in **About**.
+7. Extras: switch **中文 / EN** at the sidebar bottom; change theme mode and 6 accent colors in **Customize → Appearance**; click **Check for updates** in **About** — a dialog confirms when you are already on the latest version, and a newer version is downloaded and installed automatically with a restart.
+
+### Auto-update flow
+
+```mermaid
+flowchart LR
+  A["About → Check for updates"] --> B["Read latest GitHub Release"]
+  B --> C{"Compare versions"}
+  C -->|Same| D["Dialog: you are on the latest version"]
+  C -->|Newer| E["Download the new build<br/>progress shown in dialog"]
+  E --> F["Verify exe → exit, swap, restart"]
+  D --> G["Click OK to close"]
+```
 
 ### The six pages
 
@@ -147,7 +159,7 @@ flowchart TD
 ## Privacy & Network
 
 - **Offline by default**: no collection, no uploads, no telemetry, no ads, no sign-in.
-- **Only network action**: clicking **Check for updates** makes a WinHTTP request to `https://api.github.com/repos/wenken-code-killer/FoxBoost/releases/latest` and reads only public version / release-link fields. No local data is sent. If the repository has no Release yet, it reports "No releases yet".
+- **Only network action**: clicking **Check for updates** makes a WinHTTP request to `https://api.github.com/repos/wenken-code-killer/FoxBoost/releases/latest` and reads only the public version tag; if a newer version exists, the new `FoxBoost.exe` is downloaded from that Release's asset URL (this repository only, no local data sent). If the repository has no Release yet, it reports "No releases yet".
 - **Local files** (all next to the exe):
 
 | File | Content |
@@ -157,6 +169,7 @@ flowchart TD
 | `foxboost.log` | Recent operation log |
 | `system_backup.json` | Rollback backup of system tweaks |
 | `guard.ps1` | Logon guard script (re-synced on every start) |
+| `update.log` | Auto-update result log (only created after an update; `FoxBoost.new.exe` is a temporary download that is renamed into place) |
 
 ---
 
@@ -178,7 +191,7 @@ Disabling Memory Integrity lowers kernel-level protection — a performance-vers
 NBA 2K27 is built in. Add any Steam or local game via **Game Boost → New profile** (name, executable, process names, preload files) or edit `games.json`.
 
 **Check for updates failed / shows "No releases yet"?**
-The check needs access to GitHub. "No releases yet" means the repository has not published a Release.
+The check needs access to GitHub. "No releases yet" means the repository has not published a Release. On "Update failed" you can click Retry in the dialog.
 
 **How does the theme follow the system?**
 Auto mode (default) reads the Windows app light/dark preference every 1.5 seconds; you can also pin Light or Dark in Customize → Appearance.
@@ -187,7 +200,7 @@ Auto mode (default) reads the Windows app light/dark preference every 1.5 second
 
 ## Docs & Version
 
-- Current version: **v1.1.0** (bilingual UI, system light/dark theme, built-in update check, slimmer UI and assets)
+- Current version: **v1.1.1** (update dialogs: up-to-date prompt, automatic download / swap / restart for new versions; bilingual UI, system light/dark theme)
 - Development guide (Chinese): [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
 - Development guide (English): [docs/DEVELOPMENT_EN.md](docs/DEVELOPMENT_EN.md)
 - Chinese README: [README.md](README.md)

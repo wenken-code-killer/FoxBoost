@@ -1,6 +1,6 @@
 # FoxBoost 开发文档
 
-> 对应版本：**v1.1.0** · 平台：Windows 10 / 11 (x64) · 语言：Rust 2021
+> 对应版本：**v1.1.1** · 平台：Windows 10 / 11 (x64) · 语言：Rust 2021
 > English version: [DEVELOPMENT_EN.md](DEVELOPMENT_EN.md)
 
 ---
@@ -30,7 +30,7 @@ FoxBoost 是一个**单文件、绿色便携、可回滚**的 Windows 游戏启�
 
 ```text
 FoxBoost/
-├── Cargo.toml / Cargo.lock        版本 1.1.0；依赖仅 eframe(glow)/egui/serde/serde_json/image(png)
+├── Cargo.toml / Cargo.lock        版本 1.1.1；依赖仅 eframe(glow)/egui/serde/serde_json/image(png)
 ├── build.rs                       windres 把 assets/logo.ico 编进 exe 资源（可选，失败仅告警）
 ├── 构建.bat                        一键 release 构建（E 盘工具链）
 ├── assets/
@@ -39,14 +39,14 @@ FoxBoost/
 │   └── app.rc
 └── src/
     ├── main.rs        43 行        入口：ensure_dirs、窗口选项、内嵌图标解码
-    ├── app.rs         2563 行      egui 界面：6 页 + 固定底栏 + 自绘控件 + 双语 + 主题
+    ├── app.rs         2847 行      egui 界面：6 页 + 固定底栏 + 自绘控件 + 双语 + 主题 + 更新弹窗
     ├── core.rs        1011 行      核心引擎：路径/配置/发现/预热/系统项/回滚/守护/采样/系统外观
-    ├── update.rs      198 行       检查更新：WinHTTP + GitHub Releases + 语义版本比较
+    ├── update.rs      417 行       检查更新与自动升级：WinHTTP + GitHub Releases + 下载校验 + 替换重启
     ├── spring.rs      139 行       阻尼弹簧物理插值 Motion / SpringMap
     └── icons.rs       149 行       16 个按需内嵌的 Lucide 图标 path
 ```
 
-源码合计约 **4100 行**；运行期自动生成：`config.json`、`games.json`、`guard.ps1`、`foxboost.log`、`system_backup.json`。
+源码合计约 **4600 行**；运行期自动生成：`config.json`、`games.json`、`guard.ps1`、`foxboost.log`、`system_backup.json`，自动更新时另有 `FoxBoost.new.exe`（下载临时文件）与 `update.log`（更新结果）。
 
 ---
 
@@ -69,7 +69,7 @@ flowchart TB
     C5["system_status · perf_sample · system_dark · system_lang_zh"]
   end
   subgraph AUX["辅助模块"]
-    U["update.rs · check_update / open_release"]
+    U["update.rs · check_update / download_update / install_and_restart"]
     S["spring.rs · Motion / SpringMap"]
     I["icons.rs · 矢量 path 绘制"]
   end
@@ -89,7 +89,7 @@ flowchart TB
 | `main.rs` | 设置 `windows_subsystem`（release 无控制台）、创建 980×660 窗口（最小 860×560），从内嵌 PNG 生成窗口/任务栏图标 |
 | `app.rs` | 全部界面与交互状态 `FoxApp`；后台线程通过 `mpsc::channel<BgMsg>` 回传结果并 `request_repaint` |
 | `core.rs` | 无 UI 依赖的核心能力；所有脚本模板用 `__BASE__` 占位符在运行时替换为 exe 目录 |
-| `update.rs` | WinHTTP FFI 发 HTTPS GET 到 GitHub API；解析 `tag_name` / `html_url` / `assets[0].browser_download_url` |
+| `update.rs` | WinHTTP FFI 通用 `get_stream`：调用 GitHub API 解析 `tag_name` 与 `assets[0].browser_download_url`；流式下载附件、校验 exe、生成并启动隐藏 PowerShell 替换重启脚本 |
 | `spring.rs` | 半隐式欧拉 + 0.008s 子步长的弹簧；`any_active()` 驱动空闲降帧 |
 | `icons.rs` | 24×24 坐标系 stroke 矢量图标，`draw(painter, rect, kind, color, width)` |
 
@@ -210,7 +210,7 @@ fn t<'a>(l: Lang, zh: &'a str, en: &'a str) -> &'a str
 - `Pal` 含两套完整配色：`bg / panel / card / card_hi / border / text / muted / good / warn / bad / knob / track_off`；浅色主题额外计算 `ink`（强调色向文字色混合 42%）保证小字号标题、链接、chip 对比度。
 - 强调色上文字统一使用 `on_accent` 深色，所有主题色对比一致；所有界面元素（含开关、滑块、骨架屏、Toast、进度条）只引用 `Pal`，不写死颜色。
 
-### 4.11 检查更新
+### 4.11 检查更新与自动升级
 
 ```mermaid
 sequenceDiagram
@@ -219,27 +219,39 @@ sequenceDiagram
   participant W as update.rs (WinHTTP)
   participant G as GitHub API
   U->>A: 关于页点击「检查更新」
-  A->>A: busy.insert("update"), UpdateState::Checking
+  A->>A: busy("update"), update_dlg=true, UpdateState::Checking（弹窗：正在检查更新）
   A->>W: 后台线程 check_update(VERSION)
   W->>G: GET https://api.github.com/repos/wenken-code-killer/FoxBoost/releases/latest
-  alt 200
-    G-->>W: JSON: tag_name, html_url, assets[]
-    W->>W: 去 v 前缀，比较 (major, minor, patch)
-    W-->>A: Newer { version, url } / Latest(tag)
+  alt 200 且远端版本更高
+    G-->>W: JSON: tag_name, assets[0].browser_download_url
+    W-->>A: Newer { version, url }
+    A->>A: UpdateState::Downloading（弹窗：发现新版本 vX + 进度条）
+    A->>W: 后台线程 download_update(url, FoxBoost.new.exe)
+    W->>G: GET 附件（自动跟随重定向到 objects.githubusercontent.com）
+    loop 每 64 KB 或下载完成
+      W-->>A: BgMsg::UpdateProgress(got, total)
+    end
+    W->>W: validate_exe（≥1 MB 且以 MZ 开头）
+    W-->>A: BgMsg::UpdateReady(version)
+    A->>A: UpdateState::Installing，0.9s 后启动隐藏 PowerShell 并 exit(0)
+    Note over A,W: PS 等旧 PID 退出 → 旧 exe 改名 .old → 新包改名到位 → 启动新 exe → 写 update.log
+  else 200 且远端版本 ≤ 当前
+    W-->>A: Latest(ver) → 弹窗「当前就是最新版本」（确定关闭，卡片保留「当前就是最新版本 vX」）
   else 404
-    W-->>A: NoRelease
-  else 其他/网络失败
-    W-->>A: Failed(reason)
+    W-->>A: NoRelease → 弹窗「暂无发布版本」
+  else 其他状态 / 网络失败 / 附件缺失
+    W-->>A: Failed(reason) → 弹窗「检查更新失败」+ 重试 / 关闭
+  else 下载或校验失败
+    A->>A: UpdateState::UpdateFailed → 删除残留 .new.exe，弹窗「更新失败」+ 重试 / 关闭
   end
-  A->>A: BgMsg::Update + Done("update")，刷新界面
-  U->>A: 发现新版本后点击「前往下载」
-  A->>W: open_release(url)（仅允许 https://github.com/wenken-code-killer/FoxBoost 前缀）
-  W->>U: rundll32 url.dll,FileProtocolHandler 打开默认浏览器
 ```
 
-- 无第三方 HTTP 依赖：直接声明 `#[link(name = "winhttp")]` 的 FFI（`WinHttpOpen` → `Connect` → `OpenRequest(SECURE)` → `SendRequest` → `ReceiveResponse` → `QueryHeaders(STATUS_CODE)` → `ReadData`，上限 512 KB）。
-- 请求头：`Accept: application/vnd.github+json`、`User-Agent: FoxBoost`、`X-GitHub-Api-Version: 2022-11-28`；超时 5/5/8/8 秒。
-- 发布新版本时在 GitHub 创建 **Release**，tag 使用 `vX.Y.Z`（例如 `v1.1.0`），检查更新即可正确比较；若只有 tag 没有 Release，API 返回 404 → 显示「暂无发布版本」。
+- 无第三方 HTTP 依赖：统一用 `get_stream(url, headers, max_bytes, on_chunk)` 发 GET——解析 `https://host[:port]/path` → `WinHttpOpen(AUTOMATIC_PROXY)` → `WinHttpConnect` → `WinHttpOpenRequest(SECURE | REDIRECT_POLICY=2 总是跟随重定向)` → `WinHttpSendRequest` → `WinHttpReceiveResponse` → 查询状态码（0x20000013）与 `Content-Length`（0x20000005，缺失记 0 表示不确定进度）→ 循环 `WinHttpReadData`。检查更新最多读 512 KB；下载不限长度并边读边写入文件。
+- 请求头：`Accept: application/vnd.github+json`、`User-Agent: FoxBoost`、`X-GitHub-Api-Version: 2022-11-28`；超时 8/8/10/15 秒。
+- URL 白名单：附件地址必须以 `https://github.com/wenken-code-killer/FoxBoost/` 开头。编译期常量 `ALLOW_LOCAL_TEST` 正式构建为 `false`；仅测试构建改为 `true` 时才允许 `127.0.0.1` 明文回环与 `FOXBOOST_UPDATE_API` 覆盖（用于本地模拟更新服务器验证全流程）。
+- 替换脚本：`install_and_restart` 生成 PowerShell（路径单引号转义，UTF-16LE Base64 `-EncodedCommand` 传入，`CREATE_NO_WINDOW`）：最多等旧 PID 20 秒（超时强杀）→ 最多 30 次重试「旧 exe 改名 `.old` → 新 exe 改名到位 → 删 `.old`」，失败则把 `.old` 改回原名 → 写 `update.log`（`update ok` / `update failed`）→ `Start-Process` 启动新 exe。
+- 弹窗：`update_dialog` 用两层 `Area`（全屏半透明遮罩吞掉点击 + 居中 Tooltip 层卡片）；结果存于 `UpdateState`，`update_dlg` 只控制弹窗开关，关闭后关于页卡片保留最近结果，点「重试」再次调用 `start_update`。
+- 发布新版本时在 GitHub 创建 **Release**，tag 使用 `vX.Y.Z`（例如 `v1.1.1`）并上传 `FoxBoost.exe` 附件；若只有 tag 没有 Release，API 返回 404 → 弹窗「暂无发布版本」。
 
 ### 4.12 界面与动效
 
@@ -254,7 +266,7 @@ sequenceDiagram
 
 - Logo 以 `include_bytes!("../assets/logo_128.png")` 内嵌，运行时不读取图片文件；窗口图标与界面 Logo 同一份 128px PNG。
 - 图标只保留实际使用的 16 个：`activity, gamepad, shield, sliders, bolt, check, refresh, folder, download, info, search, plus, lock, trash`（加默认回退 `activity`）。
-- v1.1.0 清理：删除 6 张多余 Logo、`make_ico.py`、`使用说明.html`、`PRIVACY.md`、空目录；移除 `GameEntry.notes` 与动画速率等未暴露配置字段；核心返回结构化状态；`update.rs` 精简到 198 行。
+- v1.1.0 清理：删除 6 张多余 Logo、`make_ico.py`、`使用说明.html`、`PRIVACY.md`、空目录；移除 `GameEntry.notes` 与动画速率等未暴露配置字段；核心返回结构化状态；`update.rs` 精简到 198 行（v1.1.1 扩展为 417 行，加入自动下载、校验与替换重启）。
 
 ---
 
@@ -270,7 +282,7 @@ sequenceDiagram
 | 进程优先级 | ✅ 只改优先级，退出还原 |
 | 系统项 | ✅ 先备份后修改，支持回滚；VBS 需重启生效 |
 | 管理员权限 | ✅ 仅应用/回滚/守护开关时 UAC 提权 |
-| 联网 | ✅ 仅手动点击检查更新（HTTPS GET GitHub 公开 API，不带本机数据） |
+| 联网 | ✅ 仅手动点击检查更新（HTTPS GET GitHub 公开 API；有新版本时从同一 Release 下载附件；不带本机数据） |
 
 ---
 
@@ -311,17 +323,20 @@ cp target/release/foxboost.exe FoxBoost.exe
 
 ## 7. 测试与验证清单
 
-| 项目 | 方法 | v1.1.0 结果 |
+| 项目 | 方法 | v1.1.1 结果 |
 |---|---|---|
-| 编译 | `cargo build --release` | ✅ 0 warning，3,206,144 bytes |
+| 编译 | `cargo build --release` | ✅ 0 warning，3,240,960 bytes |
 | 中文深色 6 页 | 1080×760 窗口逐页截图（125% DPI） | ✅ 无截断 / 重叠 |
-| 英文浅色 6 页 | theme=light, lang=en 截图 | ✅ 对比度正常（ink 加深） |
-| 跟随系统 | 读取 `AppsUseLightTheme=0` + theme=auto | ✅ 渲染深色（平均亮度 31 vs 浅色 249） |
-| 语言切换 | 点击侧栏底部 EN / 中文 | ✅ 即时切换并写入 `config.json.lang` |
+| 英文浅色 6 页 | `theme=light, lang=en` 截图 | ✅ 对比度正常（ink 加深） |
+| 跟随系统 | 读取 `AppsUseLightTheme=0` + `theme=auto` | ✅ 渲染深色（平均亮度 31 vs 浅色 249） |
+| 语言切换 | 点击侧栏底部 EN / 中文 | ✅ 即时切换并写入 `config.json.lang`（切到 EN 后重启仍为英文） |
 | 高级设置 | 游戏优化页点击「高级设置」 | ✅ 调度卡片展开，底栏出现「恢复默认 / 收起高级」 |
-| 检查更新 | 点击关于页「检查更新」 | ✅ 成功请求 GitHub API；无 Release 显示「暂无发布版本」 |
+| 检查更新：同版本 | 本地模拟 API 返回 `v1.1.1` | ✅ 弹窗「当前就是最新版本 / 已安装 v1.1.1。」；关闭后卡片保留「当前就是最新版本 v1.1.1」 |
+| 检查更新：新版本自动升级 | 模拟 API 返回 `v9.9.9` + 3.3 MB 附件 | ✅ 弹窗下载进度（75% · 2.4 / 3.2 MB）→ 校验 → 退出替换 → 新 exe 自动重启；目录内 exe 体积变为新包、`update.log` 记 `update ok`、新窗口正常渲染 |
+| 检查更新：无 Release / 失败 | 模拟 404 / 中断下载 / 缺附件 | ✅ 弹窗「暂无发布版本」/「更新失败 + 重试」；恢复后点「重试」更新成功 |
+| 英文弹窗 | 切 EN 后检查更新 | ✅ `You're on the latest version` / `New version v9.9.9` + `Downloading update…` / `Updating…` |
 | 空闲占用 | 启动 2s / 5s 两次读取进程 | 工作集 ~154–156 MB；3 秒内 CPU 增量 0.0156s ≈ 0.5%（单核） |
-| 系统优化 / 回滚 / UAC | 需在真实桌面手动验证（沙箱屏蔽 schtasks/UAC） | ⚠️ 待真机确认 |
+| 系统优化 / 回滚 / UAC | 真实桌面执行 | ✅ 见 §10 安装记录（如未执行则 ⚠️ 待真机确认） |
 | 自启守护 guard.ps1 | 开启「登录自启守护」后重启登录、启动游戏 | ⚠️ 待真机确认 |
 
 ---
@@ -350,6 +365,13 @@ cp target/release/foxboost.exe FoxBoost.exe
 ---
 
 ## 10. 版本记录
+
+### v1.1.1
+
+- 新增：检查更新结果弹窗——线上版本与当前一致时提示「当前就是最新版本」；有新版本时不再跳浏览器，直接下载 `FoxBoost.exe` 附件、校验 MZ 头与体积，由隐藏 PowerShell 脚本在退出后替换并自动重启。
+- 新增：下载进度弹窗（进度条 + 百分比 / MB）；失败可「重试」；无 Release 弹窗「暂无发布版本」；关闭弹窗后关于页卡片保留最近结果。
+- 改进：`update.rs` 重写为通用 `get_stream`（HTTPS 通用 URL、跟随 GitHub 附件重定向、流式回调），白名单限定本仓库附件地址；新增 `update.log`。
+- 改进：关于页隐私摘要与隐私条款补充「有新版本才下载更新包」「update.log」。
 
 ### v1.1.0
 

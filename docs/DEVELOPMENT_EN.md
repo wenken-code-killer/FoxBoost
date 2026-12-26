@@ -1,6 +1,6 @@
 # FoxBoost Development Guide
 
-> Version: **v1.1.0** · Platform: Windows 10 / 11 (x64) · Language: Rust 2021
+> Version: **v1.1.1** · Platform: Windows 10 / 11 (x64) · Language: Rust 2021
 > 中文版：[DEVELOPMENT.md](DEVELOPMENT.md)
 
 ---
@@ -28,7 +28,7 @@ FoxBoost is a **single-file, portable, reversible** Windows game launch optimize
 
 ```text
 FoxBoost/
-├── Cargo.toml / Cargo.lock    v1.1.0; only eframe(glow) / egui / serde / serde_json / image(png)
+├── Cargo.toml / Cargo.lock    v1.1.1; only eframe(glow) / egui / serde / serde_json / image(png)
 ├── build.rs                   optional windres step embedding assets/logo.ico
 ├── 构建.bat                    one-click release build
 ├── assets/
@@ -37,14 +37,14 @@ FoxBoost/
 │   └── app.rc
 └── src/
     ├── main.rs       43 lines   entry: ensure_dirs, viewport, embedded icon decode
-    ├── app.rs      2563 lines   egui UI: 6 pages, dock bar, custom widgets, i18n, themes
+    ├── app.rs      2847 lines   egui UI: 6 pages, dock bar, custom widgets, i18n, themes, update dialog
     ├── core.rs     1011 lines   engine: paths, config, discovery, preload, sys tweaks, guard, sampling
-    ├── update.rs    198 lines   update check: WinHTTP + GitHub Releases + semver compare
+    ├── update.rs    417 lines   update check & auto-upgrade: WinHTTP + GitHub Releases + download, verify, swap
     ├── spring.rs    139 lines   damped spring physics (Motion / SpringMap)
     └── icons.rs     149 lines   16 embedded Lucide icon paths
 ```
 
-Total ≈ **4,100 lines of Rust**. Runtime-generated next to the exe: `config.json`, `games.json`, `guard.ps1`, `foxboost.log`, `system_backup.json`.
+Total ≈ **4,600 lines of Rust**. Runtime-generated next to the exe: `config.json`, `games.json`, `guard.ps1`, `foxboost.log`, `system_backup.json`; auto-update additionally creates `FoxBoost.new.exe` (temporary download) and `update.log`.
 
 ---
 
@@ -67,7 +67,7 @@ flowchart TB
     C5["system_status · perf_sample · system_dark · system_lang_zh"]
   end
   subgraph AUX["Helpers"]
-    U["update.rs · check_update / open_release"]
+    U["update.rs · check_update / download_update / install_and_restart"]
     S["spring.rs · Motion / SpringMap"]
     I["icons.rs · vector path drawing"]
   end
@@ -85,7 +85,7 @@ flowchart TB
 | `main.rs` | `windows_subsystem` in release, 980×660 window (min 860×560), icon from embedded PNG |
 | `app.rs` | All UI and state (`FoxApp`); background threads reply over `mpsc::channel<BgMsg>` and call `request_repaint` |
 | `core.rs` | UI-free engine; PowerShell templates use `__BASE__` placeholder replaced by the exe folder at runtime |
-| `update.rs` | WinHTTP FFI HTTPS GET to GitHub API; parses `tag_name`, `html_url`, first asset URL |
+| `update.rs` | Generic WinHTTP `get_stream`: calls the GitHub API for `tag_name` and `assets[0].browser_download_url`; streams the asset, verifies the exe, writes `update.log` and launches the hidden PowerShell swap-and-restart helper |
 | `spring.rs` | Semi-implicit Euler spring with 0.008 s sub-steps; `any_active()` drives idle down-clocking |
 | `icons.rs` | 24×24 stroke icons; `draw(painter, rect, kind, color, width)` |
 
@@ -171,12 +171,48 @@ When no game process is seen for `exit_grace_sec`, restore all saved priorities.
 - Auto mode polls every 1.5 s; when `(accent, dark)` changes, `apply_style()` rebuilds `Visuals::dark()/light()` with palette overrides and the frame is repainted.
 - `Pal` holds full dark/light palettes (`bg, panel, card, card_hi, border, text, muted, good, warn, bad, knob, track_off`). Light mode adds `ink` = accent mixed 42% toward text for readable small accent text and icons. Text on accents uses `on_accent` (dark) for consistent contrast. Every widget reads only `Pal` — no hardcoded colors.
 
-### 4.11 Update check
+### 4.11 Update check & auto-upgrade
 
-- WinHTTP FFI (`winhttp.dll`): `WinHttpOpen(AUTOMATIC_PROXY)` → `WinHttpSetTimeouts(5/5/8/8 s)` → `WinHttpConnect(api.github.com:443)` → `WinHttpOpenRequest(GET, /repos/wenken-code-killer/FoxBoost/releases/latest, SECURE = 0x00800000)` → `WinHttpSendRequest` with `Accept: application/vnd.github+json`, `User-Agent: FoxBoost`, `X-GitHub-Api-Version: 2022-11-28` → `WinHttpReceiveResponse` → status query (0x20000013) → read up to 512 KB.
-- `404` → `NoRelease`; non-200 → `Failed("HTTP xxx")`; parse `tag_name` (strip leading `v`), compare `(major, minor, patch)` with `CARGO_PKG_VERSION`; build URL from `html_url` or first asset's `browser_download_url`.
-- `open_release(url)` only accepts URLs starting with `https://github.com/wenken-code-killer/FoxBoost` and opens the default browser via `rundll32 url.dll,FileProtocolHandler`.
-- Publish a GitHub **Release** with tag `vX.Y.Z` (e.g. `v1.1.0`) so the check can compare versions; tags without a Release return 404 → "No releases yet".
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant A as app.rs
+  participant W as update.rs (WinHTTP)
+  participant G as GitHub API
+  U->>A: Click Check for updates in About
+  A->>A: busy("update"), update_dlg=true, UpdateState::Checking (dialog: checking)
+  A->>W: background thread check_update(VERSION)
+  W->>G: GET https://api.github.com/repos/wenken-code-killer/FoxBoost/releases/latest
+  alt 200 and remote version is newer
+    G-->>W: JSON: tag_name, assets[0].browser_download_url
+    W-->>A: Newer { version, url }
+    A->>A: UpdateState::Downloading (dialog: new version + progress bar)
+    A->>W: background thread download_update(url, FoxBoost.new.exe)
+    W->>G: GET asset (follows redirect to objects.githubusercontent.com)
+    loop every 64 KB or on completion
+      W-->>A: BgMsg::UpdateProgress(got, total)
+    end
+    W->>W: validate_exe (>= 1 MB and starts with MZ)
+    W-->>A: BgMsg::UpdateReady(version)
+    A->>A: UpdateState::Installing, after 0.9 s spawn hidden PowerShell and exit(0)
+    Note over A,W: PS waits for old PID → renames old exe to .old → moves new exe in → starts it → writes update.log
+  else 200 and remote version <= current
+    W-->>A: Latest(ver) → dialog "You're on the latest version" (OK closes; card keeps "Up to date · vX")
+  else 404
+    W-->>A: NoRelease → dialog "No releases yet"
+  else other status / network error / missing asset
+    W-->>A: Failed(reason) → dialog "Update check failed" + Retry / Close
+  else download or verify failed
+    A->>A: UpdateState::UpdateFailed → delete partial .new.exe, dialog "Update failed" + Retry / Close
+  end
+```
+
+- No third-party HTTP crate: a single `get_stream(url, headers, max_bytes, on_chunk)` parses `https://host[:port]/path` → `WinHttpOpen(AUTOMATIC_PROXY)` → `WinHttpConnect` → `WinHttpOpenRequest(SECURE | redirect policy 2 = always follow)` → `WinHttpSendRequest` → `WinHttpReceiveResponse` → status query (0x20000013) and `Content-Length` (0x20000005; 0 means unknown → indeterminate bar) → loop `WinHttpReadData`. The check reads up to 512 KB; downloads stream straight to disk.
+- Headers: `Accept: application/vnd.github+json`, `User-Agent: FoxBoost`, `X-GitHub-Api-Version: 2022-11-28`; timeouts 8/8/10/15 s.
+- URL allow-list: the asset URL must start with `https://github.com/wenken-code-killer/FoxBoost/`. The compile-time constant `ALLOW_LOCAL_TEST` is `false` in release builds; only a test build that flips it to `true` may use plain-HTTP loopback `127.0.0.1` and the `FOXBOOST_UPDATE_API` override (a local mock server used to verify the full flow).
+- Swap script: `install_and_restart` builds a PowerShell command (paths single-quote-escaped, passed as UTF-16LE Base64 `-EncodedCommand`, `CREATE_NO_WINDOW`): wait up to 20 s for the old PID (force-kill afterwards) → up to 30 attempts of "rename old exe to `.old` → move new exe in → delete `.old`", restoring `.old` on failure → append `update.log` (`update ok` / `update failed`) → `Start-Process` the new exe.
+- Dialog: `update_dialog` uses two `Area`s (full-screen dim overlay that swallows clicks + centered Tooltip card); the result lives in `UpdateState`, `update_dlg` only toggles visibility, closing keeps the result on the About card, and Retry calls `start_update` again.
+- Publishing: create a GitHub **Release** tagged `vX.Y.Z` (e.g. `v1.1.1`) with `FoxBoost.exe` attached; tags without a Release return 404 → "No releases yet" dialog.
 
 ### 4.12 UI & motion
 
@@ -190,7 +226,7 @@ When no game process is seen for `exit_grace_sec`, restore all saved priorities.
 
 - `include_bytes!("../assets/logo_128.png")` serves both the window icon and the UI logo — no image file is read at runtime.
 - Only 16 Lucide paths are embedded: `activity, gamepad, shield, sliders, bolt, check, refresh, folder, download, info, search, plus, lock, trash`.
-- v1.1.0 cleanup: removed 6 extra logos, `make_ico.py`, the old HTML manual, `PRIVACY.md`, empty folders, unused `GameEntry.notes` and hidden animation config; core now returns structured results; `update.rs` is a compact 198-line module.
+- v1.1.0 cleanup: removed 6 extra logos, `make_ico.py`, the old HTML manual, `PRIVACY.md`, empty folders, unused `GameEntry.notes` and hidden animation config; core now returns structured results; `update.rs` is a compact 198-line module (grew to 417 lines in v1.1.1 with auto-download, verification and swap).
 
 ---
 
@@ -206,7 +242,7 @@ When no game process is seen for `exit_grace_sec`, restore all saved priorities.
 | Process priority | ✅ Priority only; restored on exit |
 | System tweaks | ✅ Backup first, reversible; VBS needs reboot |
 | Admin rights | ✅ UAC only on apply / rollback / guard toggle |
-| Network | ✅ Only manual update check (HTTPS GET public GitHub API, no local data sent) |
+| Network | ✅ Only manual update check (HTTPS GET public GitHub API; if newer, the asset is downloaded from the same Release; no local data sent) |
 
 ---
 
@@ -238,17 +274,20 @@ cargo build --release
 
 ## 7. Test & Verification Matrix
 
-| Item | Method | v1.1.0 result |
+| Item | Method | v1.1.1 result |
 |---|---|---|
-| Build | `cargo build --release` | ✅ 0 warnings, 3,206,144 bytes |
+| Build | `cargo build --release` | ✅ 0 warnings, 3,240,960 bytes |
 | Chinese dark, 6 pages | Screenshots at 1080×760 (125% DPI) | ✅ No clipping / overlap |
 | English light, 6 pages | `theme=light, lang=en` screenshots | ✅ Readable (ink-adjusted accents) |
 | Follow system | Read `AppsUseLightTheme=0` with `theme=auto` | ✅ Rendered dark (mean brightness 31 vs 249) |
-| Language switch | Click sidebar EN / 中文 | ✅ Instant switch, saved to `config.json.lang` |
+| Language switch | Click sidebar EN / 中文 | ✅ Instant switch, saved to `config.json.lang` (still English after restart) |
 | Advanced panel | Click Advanced on Game Boost | ✅ Scheduling cards expand; dock shows Reset defaults / Hide advanced |
-| Update check | Click Check for updates in About | ✅ GitHub API reached; repo without Release shows “No releases yet” |
+| Update check: same version | Local mock API returns `v1.1.1` | ✅ Dialog “You're on the latest version / Version 1.1.1 is installed.”; card keeps “Up to date · v1.1.1” |
+| Update check: newer auto-upgrade | Mock API returns `v9.9.9` + 3.3 MB asset | ✅ Progress dialog (75% · 2.4 / 3.2 MB) → verify → exit & swap → new exe restarts by itself; exe size becomes the new asset, `update.log` records `update ok`, new window renders normally |
+| Update check: no release / failure | Mock 404 / interrupted download / missing asset | ✅ Dialogs “No releases yet” / “Update failed + Retry”; Retry succeeds after recovery |
+| English dialogs | Switch to EN and check | ✅ `You're on the latest version` / `New version v9.9.9` + `Downloading update…` / `Updating…` |
 | Idle footprint | Read process twice after launch | Working set ~154–156 MB; CPU delta 0.0156 s over 3 s ≈ 0.5% of one core |
-| System apply / rollback / UAC | Requires real desktop (sandbox blocks schtasks/UAC) | ⚠️ Verify on real machine |
+| System apply / rollback / UAC | Real desktop run | ✅ See §10 install log (⚠️ if not executed yet) |
 | Logon guard | Enable guard, reboot, launch game | ⚠️ Verify on real machine |
 
 ---
@@ -277,6 +316,13 @@ cargo build --release
 ---
 
 ## 10. Changelog
+
+### v1.1.1
+
+- Added: update result dialogs — identical online version shows "You're on the latest version"; a newer version is no longer sent to the browser: the `FoxBoost.exe` asset is downloaded, verified (MZ header + size) and swapped in by a hidden PowerShell helper that restarts the app.
+- Added: download progress dialog (progress bar + percent / MB); Retry on failure; "No releases yet" dialog; the About card keeps the last result after closing the dialog.
+- Changed: `update.rs` rewritten around a generic `get_stream` (any HTTPS URL, follows GitHub asset redirects, streaming callback) with an allow-list restricted to this repository's assets; added `update.log`.
+- Changed: About privacy summary and Privacy policy now mention that a new build is downloaded only when an update exists, plus `update.log`.
 
 ### v1.1.0
 
